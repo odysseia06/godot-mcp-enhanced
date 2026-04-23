@@ -213,35 +213,50 @@ func edit_file(params: Dictionary) -> Dictionary:
 
 
 func execute_editor_script(code: String) -> Dictionary:
-	"""Execute arbitrary GDScript code in the editor context"""
+	"""Execute arbitrary GDScript code in the editor context.
+
+	The original implementation used `GDScript.new().reload()` on an in-memory
+	script with no `resource_path`. In Godot 4.7-dev that returns
+	ERR_PARSE_ERROR even for trivial payloads like `print("hello")`, likely
+	because reload() now requires the script to be anchored in the resource
+	cache. Workaround: write the wrapped source to a temp file under user://,
+	load it with CACHE_MODE_IGNORE so repeated calls never reuse a stale
+	parse, invoke `execute()`, then delete the temp file.
+	"""
 	if code.strip_edges() == "":
 		return {"success": false, "error": "Empty code provided"}
-	
-	# Create a temporary script
-	var script = GDScript.new()
-	script.source_code = """
-extends Node
 
-func execute():
-	""" + code.indent("\t") + """
-	return {"success": true, "message": "Code executed"}
-"""
-	
-	var error = script.reload()
-	if error != OK:
-		return {"success": false, "error": "Script compilation failed: " + error_string(error)}
-	
-	# Create instance and execute
-	var instance = script.new()
-	if not instance:
+	var wrapped := "extends Node\n\nfunc execute():\n" + code.indent("\t") + "\n\treturn {\"success\": true, \"message\": \"Code executed\"}\n"
+
+	var temp_path := "user://.mcp_exec_%d_%d.gd" % [Time.get_ticks_usec(), randi()]
+	var file := FileAccess.open(temp_path, FileAccess.WRITE)
+	if file == null:
+		return {
+			"success": false,
+			"error": "Failed to open temp script for writing (err=%d)" % FileAccess.get_open_error(),
+		}
+	file.store_string(wrapped)
+	file.close()
+
+	var absolute_temp := ProjectSettings.globalize_path(temp_path)
+
+	var script := ResourceLoader.load(temp_path, "GDScript", ResourceLoader.CACHE_MODE_IGNORE) as GDScript
+	if script == null:
+		DirAccess.remove_absolute(absolute_temp)
+		return {"success": false, "error": "Script compilation failed (check provided code)"}
+
+	var instance: Object = script.new()
+	if instance == null:
+		DirAccess.remove_absolute(absolute_temp)
 		return {"success": false, "error": "Failed to create script instance"}
-	
-	var result = null
+
+	var result: Variant = null
 	if instance.has_method("execute"):
 		result = instance.call("execute")
-	
+
 	instance.free()
-	
+	DirAccess.remove_absolute(absolute_temp)
+
 	print("[Script Operations] Executed editor script")
 	return result if result else {"success": true, "message": "Code executed"}
 
