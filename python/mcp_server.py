@@ -7,6 +7,7 @@ A comprehensive MCP server for Godot Engine with advanced features for Windsurf 
 import asyncio
 import json
 import os
+import re
 from typing import Any, Optional
 
 import httpx
@@ -64,6 +65,217 @@ async def call_godot_api(endpoint: str, params: dict = None) -> dict:
             "success": False,
             "error": f"Error calling Godot API: {str(e)}"
         }
+
+
+# ===== Helpers for res:// resolution and project.godot rewriting =====
+
+_SECTION_HEADER_RE = re.compile(r'^\s*\[([^\]]+)\]\s*$')
+
+
+def _walk_up_for_project_godot(start_dir: str) -> Optional[str]:
+    """Walk up from start_dir, returning the first ancestor that contains project.godot."""
+    current = os.path.abspath(start_dir)
+    while True:
+        if os.path.isfile(os.path.join(current, "project.godot")):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
+
+
+async def _get_project_root(project_path_arg: str = "") -> str:
+    """
+    Resolve the absolute path of the active Godot project.
+
+    Priority:
+      1. Explicit project_path argument, if it contains project.godot.
+      2. Query the running Godot editor via /api/project/info.
+      3. Walk up from the current working directory until project.godot is found.
+      4. Fall back to the explicit project_path even if project.godot is absent
+         (supports creating a new project scaffold).
+    """
+    if project_path_arg:
+        candidate = os.path.abspath(project_path_arg)
+        if os.path.isfile(os.path.join(candidate, "project.godot")):
+            return candidate
+
+    try:
+        info = await call_godot_api("/api/project/info")
+        project_path = ""
+        if isinstance(info, dict) and info.get("success"):
+            data = info.get("data") or {}
+            project_path = data.get("project_path") or ""
+        if project_path:
+            normalized = os.path.abspath(project_path)
+            if os.path.isfile(os.path.join(normalized, "project.godot")):
+                return normalized
+    except Exception:
+        pass
+
+    found = _walk_up_for_project_godot(".")
+    if found:
+        return found
+
+    if project_path_arg:
+        return os.path.abspath(project_path_arg)
+
+    raise FileNotFoundError(
+        "Cannot resolve Godot project root. Pass 'project_path' explicitly, "
+        "ensure the Godot editor is running on port %d, or run the MCP server "
+        "from a directory at or below a project.godot." % GODOT_PORT
+    )
+
+
+async def _resolve_res_path(path: str, project_path_arg: str = "") -> str:
+    """Resolve a res:// path to an absolute filesystem path. Non-res paths pass through."""
+    if path.startswith("res://"):
+        project_root = await _get_project_root(project_path_arg)
+        return os.path.join(project_root, path[len("res://"):])
+    return path
+
+
+def _format_godot_value(value: Any) -> str:
+    """
+    Format a Python value as a Godot project.godot literal.
+
+    Preserves Godot-flavored expressions like PackedStringArray(...), Color(...),
+    already-quoted strings, booleans, and numbers. Plain strings are quoted and
+    their special characters escaped.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if re.match(r'^[A-Z][A-Za-z0-9_]*\s*\(', stripped):
+            return stripped
+        if len(stripped) >= 2 and stripped.startswith('"') and stripped.endswith('"'):
+            return stripped
+        if stripped in ("true", "false"):
+            return stripped
+        if re.match(r'^-?\d+(\.\d+)?([eE][+-]?\d+)?$', stripped):
+            return stripped
+        escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+        return '"' + escaped + '"'
+    return '"' + str(value) + '"'
+
+
+def _apply_project_settings(settings_file: str, settings: dict) -> None:
+    """
+    Section-aware rewriter for Godot's project.godot file.
+
+      * Keys like 'autoload/Foo' land under [autoload]; the section is created if missing.
+      * Keys without a slash land in the preamble above the first [section] header.
+      * Existing keys are updated in place; new keys are appended to their section.
+      * Values are formatted by _format_godot_value so Godot expressions (PackedStringArray(...),
+        Color(...), etc.) survive round-tripping rather than being re-quoted as strings.
+    """
+    if not os.path.exists(settings_file):
+        raise FileNotFoundError(f"project.godot not found: {settings_file}")
+
+    with open(settings_file, 'r', encoding='utf-8') as f:
+        content = f.read()
+
+    had_trailing_newline = content.endswith("\n")
+    lines = content.splitlines()
+
+    sections = []
+    current_name = ""
+    current_header_idx: Optional[int] = None
+    current_start = 0
+    for i, line in enumerate(lines):
+        m = _SECTION_HEADER_RE.match(line)
+        if m:
+            sections.append({
+                "name": current_name,
+                "header_idx": current_header_idx,
+                "start": current_start,
+                "end": i,
+            })
+            current_name = m.group(1).strip()
+            current_header_idx = i
+            current_start = i + 1
+    sections.append({
+        "name": current_name,
+        "header_idx": current_header_idx,
+        "start": current_start,
+        "end": len(lines),
+    })
+
+    updates_by_section: dict = {}
+    for key, value in settings.items():
+        if "/" in key:
+            section_name, _, leaf = key.partition("/")
+        else:
+            section_name, leaf = "", key
+        updates_by_section.setdefault(section_name, []).append((leaf, value))
+
+    output_lines: list = []
+    handled_sections: set = set()
+
+    for sec in sections:
+        if sec["header_idx"] is not None:
+            output_lines.append(lines[sec["header_idx"]])
+
+        updates = updates_by_section.get(sec["name"], [])
+        handled_sections.add(sec["name"])
+        matched_leaves: set = set()
+
+        s, e = sec["start"], sec["end"]
+        trim_e = e
+        while trim_e > s and lines[trim_e - 1].strip() == "":
+            trim_e -= 1
+
+        for i in range(s, trim_e):
+            line = lines[i]
+            stripped = line.lstrip()
+            if stripped == "" or stripped.startswith(";") or stripped.startswith("#"):
+                output_lines.append(line)
+                continue
+            eq_idx = line.find("=")
+            if eq_idx == -1:
+                output_lines.append(line)
+                continue
+            leaf_on_line = line[:eq_idx].strip()
+            replacement = None
+            for (u_leaf, u_val) in updates:
+                if u_leaf == leaf_on_line and u_leaf not in matched_leaves:
+                    replacement = (u_leaf, u_val)
+                    break
+            if replacement:
+                u_leaf, u_val = replacement
+                output_lines.append(f"{u_leaf}={_format_godot_value(u_val)}")
+                matched_leaves.add(u_leaf)
+            else:
+                output_lines.append(line)
+
+        for (u_leaf, u_val) in updates:
+            if u_leaf not in matched_leaves:
+                output_lines.append(f"{u_leaf}={_format_godot_value(u_val)}")
+                matched_leaves.add(u_leaf)
+
+        for i in range(trim_e, e):
+            output_lines.append(lines[i])
+
+    for section_name, updates in updates_by_section.items():
+        if section_name in handled_sections:
+            continue
+        if output_lines and output_lines[-1].strip() != "":
+            output_lines.append("")
+        if section_name:
+            output_lines.append(f"[{section_name}]")
+            output_lines.append("")
+        for (u_leaf, u_val) in updates:
+            output_lines.append(f"{u_leaf}={_format_godot_value(u_val)}")
+
+    new_content = "\n".join(output_lines)
+    if had_trailing_newline:
+        new_content += "\n"
+
+    with open(settings_file, 'w', encoding='utf-8') as f:
+        f.write(new_content)
 
 
 # ===== TOOL DEFINITIONS =====
@@ -634,6 +846,10 @@ async def list_tools() -> list[Tool]:
                     "scene_path": {
                         "type": "string",
                         "description": "Path to the scene file (res:// or absolute path)"
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional absolute path of the Godot project root. If omitted, the server queries the running editor or walks up from CWD to find project.godot."
                     }
                 },
                 "required": ["scene_path"]
@@ -647,11 +863,15 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "scene_path": {
                         "type": "string",
-                        "description": "Path where the scene file will be saved"
+                        "description": "Path where the scene file will be saved (res:// or absolute)"
                     },
                     "content": {
                         "type": "string",
                         "description": "Complete .tscn file content"
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional absolute path of the Godot project root. If omitted, the server queries the running editor or walks up from CWD to find project.godot."
                     }
                 },
                 "required": ["scene_path", "content"]
@@ -665,7 +885,11 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "script_path": {
                         "type": "string",
-                        "description": "Path to the script file"
+                        "description": "Path to the script file (res:// or absolute)"
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional absolute path of the Godot project root. If omitted, the server queries the running editor or walks up from CWD to find project.godot."
                     }
                 },
                 "required": ["script_path"]
@@ -679,11 +903,15 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "script_path": {
                         "type": "string",
-                        "description": "Path where the script file will be saved"
+                        "description": "Path where the script file will be saved (res:// or absolute)"
                     },
                     "content": {
                         "type": "string",
                         "description": "Complete script content"
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional absolute path of the Godot project root. If omitted, the server queries the running editor or walks up from CWD to find project.godot."
                     }
                 },
                 "required": ["script_path", "content"]
@@ -697,28 +925,28 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "project_path": {
                         "type": "string",
-                        "description": "Path to the project directory"
+                        "description": "Optional absolute path of the Godot project root. If omitted, the server queries the running editor or walks up from CWD to find project.godot."
                     }
                 },
-                "required": ["project_path"]
+                "required": []
             }
         ),
         Tool(
             name="update_project_settings",
-            description="Update specific settings in project.godot file",
+            description="Update specific settings in project.godot file. Writes section-aware INI so keys like 'autoload/Foo' land under [autoload], new sections are created when needed, and values such as PackedStringArray(...) are preserved instead of being re-quoted.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "project_path": {
                         "type": "string",
-                        "description": "Path to the project directory"
+                        "description": "Optional absolute path of the Godot project root. If omitted, the server queries the running editor or walks up from CWD to find project.godot."
                     },
                     "settings": {
                         "type": "object",
-                        "description": "Settings to update (e.g., {'application/config/name': 'My Game'})"
+                        "description": "Settings to update (e.g., {'application/config/name': 'My Game', 'autoload/EventBus': '*res://scripts/core/event_bus.gd'})"
                     }
                 },
-                "required": ["project_path", "settings"]
+                "required": ["settings"]
             }
         ),
         Tool(
@@ -729,7 +957,11 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "dir_path": {
                         "type": "string",
-                        "description": "Path to the directory to create"
+                        "description": "Path to the directory to create (res:// or absolute)"
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional absolute path of the Godot project root. If omitted, the server queries the running editor or walks up from CWD to find project.godot."
                     }
                 },
                 "required": ["dir_path"]
@@ -743,12 +975,16 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "dir_path": {
                         "type": "string",
-                        "description": "Path to the directory"
+                        "description": "Path to the directory (res:// or absolute)"
                     },
                     "recursive": {
                         "type": "boolean",
                         "description": "List recursively",
                         "default": False
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional absolute path of the Godot project root. If omitted, the server queries the running editor or walks up from CWD to find project.godot."
                     }
                 },
                 "required": ["dir_path"]
@@ -1072,129 +1308,110 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 "error": f"Failed to get Godot version: {str(e)}"
             })
     
-    # Handle direct file system tools (work without Godot running)
+    # Handle direct file system tools. These work without Godot running, and
+    # resolve `res://` paths by (1) using the explicit project_path argument if
+    # given, (2) querying the running Godot editor, or (3) walking up from CWD
+    # to find project.godot. See _get_project_root for details.
     if name in ["read_scene_file", "write_scene_file", "read_script_file", "write_script_file",
                 "read_project_settings", "update_project_settings", "create_directory", "list_directory"]:
-        
+
+        project_path_arg = arguments.get("project_path", "")
+
         if name == "read_scene_file":
             scene_path = arguments.get("scene_path", "")
-            if scene_path.startswith("res://"):
-                scene_path = scene_path.replace("res://", "./")
-            
             try:
-                with open(scene_path, 'r', encoding='utf-8') as f:
+                resolved = await _resolve_res_path(scene_path, project_path_arg)
+                with open(resolved, 'r', encoding='utf-8') as f:
                     content = f.read()
-                return _make_response({"success": True, "path": scene_path, "content": content})
+                return _make_response({"success": True, "path": resolved, "content": content})
             except Exception as e:
                 return _make_response({"success": False, "error": f"Failed to read scene file: {str(e)}"})
-        
+
         elif name == "write_scene_file":
             scene_path = arguments.get("scene_path", "")
             content = arguments.get("content", "")
-            
-            if scene_path.startswith("res://"):
-                scene_path = scene_path.replace("res://", "./")
-            
             try:
-                os.makedirs(os.path.dirname(scene_path) if os.path.dirname(scene_path) else ".", exist_ok=True)
-                with open(scene_path, 'w', encoding='utf-8') as f:
+                resolved = await _resolve_res_path(scene_path, project_path_arg)
+                parent = os.path.dirname(resolved)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(resolved, 'w', encoding='utf-8') as f:
                     f.write(content)
-                return _make_response({"success": True, "path": scene_path, "message": "Scene file written successfully"})
+                return _make_response({"success": True, "path": resolved, "message": "Scene file written successfully"})
             except Exception as e:
                 return _make_response({"success": False, "error": f"Failed to write scene file: {str(e)}"})
-        
+
         elif name == "read_script_file":
             script_path = arguments.get("script_path", "")
-            if script_path.startswith("res://"):
-                script_path = script_path.replace("res://", "./")
-            
             try:
-                with open(script_path, 'r', encoding='utf-8') as f:
+                resolved = await _resolve_res_path(script_path, project_path_arg)
+                with open(resolved, 'r', encoding='utf-8') as f:
                     content = f.read()
-                return _make_response({"success": True, "path": script_path, "content": content})
+                return _make_response({"success": True, "path": resolved, "content": content})
             except Exception as e:
                 return _make_response({"success": False, "error": f"Failed to read script file: {str(e)}"})
-        
+
         elif name == "write_script_file":
             script_path = arguments.get("script_path", "")
             content = arguments.get("content", "")
-            
-            if script_path.startswith("res://"):
-                script_path = script_path.replace("res://", "./")
-            
             try:
-                os.makedirs(os.path.dirname(script_path) if os.path.dirname(script_path) else ".", exist_ok=True)
-                with open(script_path, 'w', encoding='utf-8') as f:
+                resolved = await _resolve_res_path(script_path, project_path_arg)
+                parent = os.path.dirname(resolved)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(resolved, 'w', encoding='utf-8') as f:
                     f.write(content)
-                return _make_response({"success": True, "path": script_path, "message": "Script file written successfully"})
+                return _make_response({"success": True, "path": resolved, "message": "Script file written successfully"})
             except Exception as e:
                 return _make_response({"success": False, "error": f"Failed to write script file: {str(e)}"})
-        
+
         elif name == "read_project_settings":
-            project_path = arguments.get("project_path", ".")
-            settings_file = os.path.join(project_path, "project.godot")
-            
             try:
+                project_root = await _get_project_root(project_path_arg)
+                settings_file = os.path.join(project_root, "project.godot")
                 with open(settings_file, 'r', encoding='utf-8') as f:
                     content = f.read()
                 return _make_response({"success": True, "path": settings_file, "content": content})
             except Exception as e:
                 return _make_response({"success": False, "error": f"Failed to read project settings: {str(e)}"})
-        
+
         elif name == "update_project_settings":
-            project_path = arguments.get("project_path", ".")
             settings = arguments.get("settings", {})
-            settings_file = os.path.join(project_path, "project.godot")
-            
             try:
-                with open(settings_file, 'r', encoding='utf-8') as f:
-                    lines = f.readlines()
-                
-                for key, value in settings.items():
-                    found = False
-                    for i, line in enumerate(lines):
-                        if line.startswith(key):
-                            lines[i] = f'{key}="{value}"\n'
-                            found = True
-                            break
-                    if not found:
-                        lines.append(f'{key}="{value}"\n')
-                
-                with open(settings_file, 'w', encoding='utf-8') as f:
-                    f.writelines(lines)
-                
-                return _make_response({"success": True, "message": "Project settings updated successfully"})
+                project_root = await _get_project_root(project_path_arg)
+                settings_file = os.path.join(project_root, "project.godot")
+                _apply_project_settings(settings_file, settings)
+                return _make_response({
+                    "success": True,
+                    "message": "Project settings updated successfully",
+                    "path": settings_file,
+                })
             except Exception as e:
                 return _make_response({"success": False, "error": f"Failed to update project settings: {str(e)}"})
-        
+
         elif name == "create_directory":
             dir_path = arguments.get("dir_path", "")
-            if dir_path.startswith("res://"):
-                dir_path = dir_path.replace("res://", "./")
-            
             try:
-                os.makedirs(dir_path, exist_ok=True)
-                return _make_response({"success": True, "path": dir_path, "message": "Directory created successfully"})
+                resolved = await _resolve_res_path(dir_path, project_path_arg)
+                os.makedirs(resolved, exist_ok=True)
+                return _make_response({"success": True, "path": resolved, "message": "Directory created successfully"})
             except Exception as e:
                 return _make_response({"success": False, "error": f"Failed to create directory: {str(e)}"})
-        
+
         elif name == "list_directory":
             dir_path = arguments.get("dir_path", ".")
             recursive = arguments.get("recursive", False)
-            
-            if dir_path.startswith("res://"):
-                dir_path = dir_path.replace("res://", "./")
-            
             try:
+                resolved = await _resolve_res_path(dir_path, project_path_arg)
                 if recursive:
                     files = []
-                    for root, dirs, filenames in os.walk(dir_path):
+                    for root, dirs, filenames in os.walk(resolved):
                         for filename in filenames:
                             files.append(os.path.join(root, filename))
                 else:
-                    files = [os.path.join(dir_path, f) for f in os.listdir(dir_path)]
-                
-                return _make_response({"success": True, "path": dir_path, "files": files, "count": len(files)})
+                    files = [os.path.join(resolved, f) for f in os.listdir(resolved)]
+
+                return _make_response({"success": True, "path": resolved, "files": files, "count": len(files)})
             except Exception as e:
                 return _make_response({"success": False, "error": f"Failed to list directory: {str(e)}"})
     
