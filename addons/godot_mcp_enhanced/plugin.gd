@@ -8,6 +8,10 @@ const ScriptOperations = preload("res://addons/godot_mcp_enhanced/script_operati
 const DebuggerIntegration = preload("res://addons/godot_mcp_enhanced/debugger_integration.gd")
 const FileOperations = preload("res://addons/godot_mcp_enhanced/file_operations.gd")
 const RuntimeOperations = preload("res://addons/godot_mcp_enhanced/runtime_operations.gd")
+const MCPDebuggerPlugin = preload("res://addons/godot_mcp_enhanced/mcp_debugger_plugin.gd")
+
+const MCP_AUTOLOAD_NAME := "MCPRuntime"
+const MCP_AUTOLOAD_PATH := "res://addons/godot_mcp_enhanced/runtime_bridge.gd"
 
 var http_server: Node
 var screenshot_manager: Node
@@ -16,6 +20,7 @@ var script_operations: Node
 var debugger_integration: Node
 var file_operations: Node
 var runtime_operations: Node
+var mcp_debugger_plugin  # EditorDebuggerPlugin
 
 var bottom_panel: Control
 var config: Dictionary = {}
@@ -60,7 +65,17 @@ func _enter_tree() -> void:
 	runtime_operations.name = "MCPRuntimeOperations"
 	runtime_operations.editor_interface = get_editor_interface()
 	add_child(runtime_operations)
-	
+
+	# Runtime-side autoload for the debugger round-trip (screenshots, etc.).
+	# Persisted in project.godot; removed on plugin disable.
+	add_autoload_singleton(MCP_AUTOLOAD_NAME, MCP_AUTOLOAD_PATH)
+
+	# Editor-side debugger plugin that receives mcp:* messages from the
+	# running game and exposes them to screenshot_manager.
+	mcp_debugger_plugin = MCPDebuggerPlugin.new()
+	add_debugger_plugin(mcp_debugger_plugin)
+	screenshot_manager.debugger_plugin = mcp_debugger_plugin
+
 	# Connect HTTP server to operation handlers
 	_setup_http_routes()
 	
@@ -91,22 +106,28 @@ func _enter_tree() -> void:
 
 func _exit_tree() -> void:
 	print("[Godot MCP Enhanced] Shutting down plugin...")
-	
+
 	# Stop HTTP server
 	if http_server:
 		http_server.stop_server()
-	
+
+	# Tear down editor debugger plugin and its runtime autoload counterpart.
+	if mcp_debugger_plugin:
+		remove_debugger_plugin(mcp_debugger_plugin)
+		mcp_debugger_plugin = null
+	remove_autoload_singleton(MCP_AUTOLOAD_NAME)
+
 	# Remove bottom panel
 	if bottom_panel:
 		remove_control_from_bottom_panel(bottom_panel)
 		bottom_panel.queue_free()
-	
+
 	# Clean up nodes
-	for child in [http_server, screenshot_manager, scene_operations, 
+	for child in [http_server, screenshot_manager, scene_operations,
 				  script_operations, debugger_integration, file_operations, runtime_operations]:
 		if child:
 			child.queue_free()
-	
+
 	print("[Godot MCP Enhanced] Plugin shutdown complete")
 
 
@@ -377,7 +398,9 @@ func _handle_get_editor_screenshot(params: Dictionary) -> Dictionary:
 
 
 func _handle_get_running_scene_screenshot(params: Dictionary) -> Dictionary:
-	var screenshot_data = screenshot_manager.capture_running_scene_screenshot()
+	var screenshot_data: String = await screenshot_manager.capture_running_scene_screenshot()
+	if screenshot_data == "":
+		return {"success": false, "error": "No screenshot captured. Is a scene currently playing?"}
 	return {"success": true, "data": {"screenshot": screenshot_data}}
 
 
